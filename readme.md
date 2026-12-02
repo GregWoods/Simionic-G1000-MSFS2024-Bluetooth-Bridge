@@ -95,7 +95,7 @@ The corresponding external hardware device (like the Simionic SHB1000) powered o
     Needless to say, this only swaps the button input, but NOT what you see on a screen you might have plugged into the bezel...
 1. **Assign Roles Manually**
     * If a hardware device somehow lost its role (e.g., after an unexpected reconnection) or you want to explicitly overwrite its persistent assignment without swapping, you can press **[L]**.
-      The application will loop over all known devices and prompt you to enforce a new role (`P=PFD`, `M=MFD`, `R=RADIO`). Your choice will be immediately saved.
+      The application will loop over all known devices and prompt you to enforce a new role (`P=PFD`, `M=MFD`, `R=RADIO`). While it asks about a bezel, that bezel's backlight flashes so you can tell which one it is. Your choice will be immediately saved.
     * At start-up, bezels that are already known are connected straight to their saved role without asking. Only new bezels flash their backlight and ask for a role.
 1. **Print Commands to Console**
     * By default, the bridge silently passes button inputs from the bezel directly to the simulator.

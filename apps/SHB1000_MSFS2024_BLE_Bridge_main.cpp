@@ -269,6 +269,8 @@ static std::unordered_map<std::string, LongPressState> g_longPress; // Key: devi
 
 // Stores the active Bluetooth connections to send commands (such as lights)
 static std::map<std::string, SimpleBLE::Peripheral> g_activePeripherals;
+// Backlight byte last sent to the bezels, so an identify-flash can restore it afterwards
+static std::atomic<uint8_t> g_currentBrightness{0x00};
 
 static WASMIF* wasmPtr = nullptr;
 
@@ -2429,9 +2431,30 @@ int ble_run_session_scan_until_all_addresses(
                 }
                 for (auto& dev : devicesCopy) {
                     if (dev.address.empty()) continue;
+
+                    // Flash this bezel's backlight while asking about it, so it's clear which one is meant
+                    std::optional<BacklightIdentifyBlinker> blinker;
+                    {
+                        std::string cleanAddr;
+                        canonicalize_mac(dev.address, cleanAddr);
+                        std::optional<ConnectedDevice> connected;
+                        {
+                            std::lock_guard<std::mutex> lk(g_ble.m);
+                            auto it = g_ble.connected.find(cleanAddr);
+                            if (it != g_ble.connected.end()) connected = it->second;
+                        }
+                        if (connected && connected->p.is_connected()) {
+                            blinker.emplace(connected->p, connected->service_uuid,
+                                            SimpleBLE::BluetoothUUID(g_settings.lightBrightnessCharacteristicUUID),
+                                            g_currentBrightness.load());
+                        }
+                    }
+
                     std::cout << "Device: " << dev.ble_name << " [" << dev.address << "] is currently: " << dev.instrument << "\n";
+                    std::cout << (blinker ? "   -> The BACKLIGHT of this bezel is now flashing.\n"
+                                          : "   -> (Not connected right now, so it can't flash.)\n");
                     std::cout << "Enter new role (P=PFD, M=MFD, R=RADIO), or any other key to keep: ";
-                    
+
                     int wait_ms = 10000;
                     char choice = 0;
                     while (wait_ms > 0 && !g_ble.shuttingDown) {
@@ -2443,7 +2466,8 @@ int ble_run_session_scan_until_all_addresses(
                         std::this_thread::sleep_for(std::chrono::milliseconds(100));
                         wait_ms -= 100;
                     }
-                    
+                    if (blinker) blinker->stop(); // Answered (or timed out): stop flashing and restore the backlight
+
                     if (choice == 0) {
                          std::cout << " Timeout.\n";
                     } else if (choice == 'P' || choice == 'M' || choice == 'R') {
@@ -2590,6 +2614,7 @@ void trigger_fast_reconnect() {
 
 // Helper function: Send backlight brightness level to all connected devices
 static void send_brightness_to_all(uint8_t level) {
+    g_currentBrightness = level;
     SimpleBLE::ByteArray data;
     data.push_back(level); 
 
