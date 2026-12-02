@@ -96,6 +96,7 @@ The corresponding external hardware device (like the Simionic SHB1000) powered o
 1. **Assign Roles Manually**
     * If a hardware device somehow lost its role (e.g., after an unexpected reconnection) or you want to explicitly overwrite its persistent assignment without swapping, you can press **[L]**.
       The application will loop over all known devices and prompt you to enforce a new role (`P=PFD`, `M=MFD`, `R=RADIO`). While it asks about a bezel, that bezel's backlight flashes so you can tell which one it is. Your choice will be immediately saved.
+    * While the simulator isn't connected (the `[SimPing]` messages), the bezel backlights are switched OFF. They come back on at your chosen brightness (the config default, or what you last set with [1]-[4]) as soon as the simulator connects again.
     * At start-up, known bezels with `"auto_reconnect": true` in `SHB1000_known_devices.config` (the default for bezels the app has saved) are connected straight to their saved role without asking. New bezels, and known ones with `"auto_reconnect": false`, flash their backlight and ask for a role.
 1. **Print Commands to Console**
     * By default, the bridge silently passes button inputs from the bezel directly to the simulator.
