@@ -2455,22 +2455,20 @@ int ble_run_session_scan_until_all_addresses(
                                           : "   -> (Not connected right now, so it can't flash.)\n");
                     std::cout << "Enter new role (P=PFD, M=MFD, R=RADIO), or any other key to keep: ";
 
-                    int wait_ms = 10000;
+                    // Wait (no timeout) for a key, so the bezel keeps flashing until a choice is made
                     char choice = 0;
-                    while (wait_ms > 0 && !g_ble.shuttingDown) {
+                    while (!g_ble.shuttingDown) {
                         if (_kbhit()) {
-                            choice = std::toupper(_getch());
+                            choice = static_cast<char>(std::toupper(_getch()));
                             std::cout << choice << "\n";
                             break;
                         }
                         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                        wait_ms -= 100;
                     }
-                    if (blinker) blinker->stop(); // Answered (or timed out): stop flashing and restore the backlight
+                    if (blinker) blinker->stop(); // Answered: stop flashing and restore the backlight
+                    if (choice == 0) break;        // Shutting down
 
-                    if (choice == 0) {
-                         std::cout << " Timeout.\n";
-                    } else if (choice == 'P' || choice == 'M' || choice == 'R') {
+                    if (choice == 'P' || choice == 'M' || choice == 'R') {
                          if (choice == 'P') dev.instrument = "PFD";
                          else if (choice == 'M') dev.instrument = "MFD";
                          else if (choice == 'R') dev.instrument = "RADIO";
