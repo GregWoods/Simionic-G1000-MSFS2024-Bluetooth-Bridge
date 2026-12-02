@@ -269,6 +269,8 @@ static std::unordered_map<std::string, LongPressState> g_longPress; // Key: devi
 
 // Stores the active Bluetooth connections to send commands (such as lights)
 static std::map<std::string, SimpleBLE::Peripheral> g_activePeripherals;
+// Backlight byte last sent to the bezels, so an identify-flash can restore it afterwards
+static std::atomic<uint8_t> g_currentBrightness{0x00};
 
 static WASMIF* wasmPtr = nullptr;
 
@@ -1202,6 +1204,7 @@ bool load_master_config(const std::string& filename) {
             g_settings.characteristicUUID = shb.value("characteristicUUID", "");
             g_settings.lightBrightnessCharacteristicUUID = shb.value("lightBrightnessCharacteristicUUID", "");
             g_settings.defaultBrightness = level_to_brightness_byte(shb.value("defaultBrightness", 4));
+            g_currentBrightness = g_settings.defaultBrightness; // Until something else is sent
             
             // Load values for brisk / fast turning (if present in config, otherwise fallback)
             g_settings.fastTurnSensitivity1 = shb.value("fastTurnSensitivity1", g_settings.fastTurnSensitivity1);
@@ -1778,6 +1781,8 @@ private:
             write_level(restore_level_); // Back to the configured brightness
         } catch (const std::exception& e) {
             std::cerr << "[BLINK] Error while blinking: " << e.what() << std::endl;
+            // Don't leave the backlight dark (or at full) - one more try at restoring it
+            try { write_level(restore_level_); } catch (...) {}
         }
     }
 
@@ -2034,37 +2039,8 @@ int ble_run_session_scan_until_all_addresses(
         // The setup asks for keys like P/M/A and y/n - suppress the global hotkeys meanwhile
         InteractivePromptGuard promptGuard;
 
-        // 4. AFTER the scan: User verification (in the main thread!)
-        for (auto& p : found_candidates) {
-            std::string addr = p.address();
-            
-            // Find the associated instrument in g_knownDevices (copy it, the prompt below waits for input)
-            std::string knownInstrument;
-            bool isKnown = false;
-            {
-                std::lock_guard<std::recursive_mutex> lock(g_devicesMutex);
-                auto it = std::find_if(g_knownDevices.begin(), g_knownDevices.end(),
-                                    [&](const HardwareDevice& d) { return d.address == addr; });
-                if (it != g_knownDevices.end()) {
-                    isKnown = true;
-                    knownInstrument = it->instrument;
-                }
-            }
-
-            if (isKnown) {
-                std::cout << "\nFound: " << knownInstrument << " (" << addr << ")" << std::endl;
-                std::cout << "Should this device be connected as '" << knownInstrument << "'? (y/n): ";
-                
-                char choice;
-                std::cin >> choice;
-                
-                if (choice == 'y' || choice == 'Y' || choice == 'j' || choice == 'J') {
-                    std::cout << "[INFO] Connecting to " << knownInstrument << "..." << std::endl;
-                }
-            }
-        }
-
-        // --- PHASE 2: INTERACTIVE IDENTIFICATION & ASSIGNMENT ---
+        // --- IDENTIFICATION & ASSIGNMENT ---
+        // Known devices are connected straight to their saved role; only unknown ones are asked about.
         std::cout << "----------------------------------------------------" << std::endl;
         std::cout << "\n[INFO] Starting identification of " << found_candidates.size() << " candidates...\n";
 
@@ -2084,53 +2060,49 @@ int ble_run_session_scan_until_all_addresses(
                     continue;
                 }
 
-                // --- IDENTIFICATION: flash the backlight until the role is chosen (Background) ---
-                std::cout << "   -> The BACKLIGHT of this bezel is now flashing (not the small Bluetooth LED)." << std::endl;
-                BacklightIdentifyBlinker blinker(p, service_uuid,
-                                                 SimpleBLE::BluetoothUUID(g_settings.lightBrightnessCharacteristicUUID),
-                                                 g_settings.defaultBrightness);
+                // --- Role from the saved config (if this bezel is already known) ---
+                char knownChoice = 0;
+                bool knownAutoReconnect = false;
+                {
+                    std::lock_guard<std::recursive_mutex> knownRoleLock(g_devicesMutex);
+                    for (const auto& dev : g_knownDevices) {
+                        std::string cleanDevAddr;
+                        canonicalize_mac(dev.address, cleanDevAddr);
 
-                // --- Dynamic Role Assignment ---
-                // 1. Determine standard role (proposal)
-                char defChar = 'K'; // Fallback: Skip
-                std::string defLabel = "K"; 
-                bool foundInConfig = false;
-
-                std::unique_lock<std::recursive_mutex> defaultRoleLock(g_devicesMutex);
-                for (const auto& dev : g_knownDevices) {
-                    std::string cleanDevAddr;
-                    canonicalize_mac(dev.address, cleanDevAddr);
-                    
-                    if (cleanDevAddr == mac) { // 'mac' is the already cleaned MAC of the current device
-                        if (dev.instrument == "PFD") { defChar = 'P'; defLabel = "P"; }
-                        else if (dev.instrument == "MFD") { defChar = 'M'; defLabel = "M"; }
-                        else if (dev.instrument == "RADIO") { defChar = 'A'; defLabel = "A"; }
-                        foundInConfig = true;
-                        break;
+                        if (cleanDevAddr == mac) { // 'mac' is the already cleaned MAC of the current device
+                            if (dev.instrument == "PFD") knownChoice = 'P';
+                            else if (dev.instrument == "MFD") knownChoice = 'M';
+                            else if (dev.instrument == "RADIO") knownChoice = 'A';
+                            knownAutoReconnect = dev.auto_reconnect;
+                            break;
+                        }
                     }
                 }
-                defaultRoleLock.unlock(); // Don't hold it while waiting for input
 
-                // 2. Display prompt
-                // (without the value at the end - that comes in a moment)
-                std::cout << "\n>>> Choose role for " << p.identifier() << " [" << mac << "]:" << std::endl;
-                std::cout << "(P)FD, (M)FD, R(A)dio, S(K)IP? : ";
-
-                // 2. "Inject" the proposal into the buffer
-                if (foundInConfig) {
-                    inject_default_input(defLabel); 
-                }
-
-                std::string input;
-                std::getline(std::cin, input);
-                blinker.stop(); // Answered: stop flashing before we continue talking to the device
-
-                // 3. Process input
                 char choice;
-                if (input.empty()) {
-                    choice = defChar; // Take the proposal
+                if (knownChoice != 0 && knownAutoReconnect) {
+                    // Known bezel set to auto-reconnect: no flashing, no question - use the saved role
+                    choice = knownChoice;
+                    std::cout << "   -> Known device, using saved role." << std::endl;
                 } else {
-                    choice = std::toupper(input[0]);
+                    // --- IDENTIFICATION: flash the backlight until the role is chosen (Background) ---
+                    std::cout << "   -> The BACKLIGHT of this bezel is now flashing (not the small Bluetooth LED)." << std::endl;
+                    BacklightIdentifyBlinker blinker(p, service_uuid,
+                                                     SimpleBLE::BluetoothUUID(g_settings.lightBrightnessCharacteristicUUID),
+                                                     g_settings.defaultBrightness);
+
+                    std::cout << "\n>>> Choose role for " << p.identifier() << " [" << mac << "]:" << std::endl;
+                    std::cout << "(P)FD, (M)FD, R(A)dio, S(K)IP? : ";
+
+                    // Known but not set to auto-reconnect: pre-type the saved role as the proposal
+                    if (knownChoice != 0) inject_default_input(std::string(1, knownChoice));
+
+                    std::string input;
+                    std::getline(std::cin, input);
+                    blinker.stop(); // Answered: stop flashing before we continue talking to the device
+
+                    char fallback = (knownChoice != 0) ? knownChoice : 'K';
+                    choice = input.empty() ? fallback : static_cast<char>(std::toupper(static_cast<unsigned char>(input[0])));
                 }
 
 
@@ -2468,24 +2440,53 @@ int ble_run_session_scan_until_all_addresses(
                 }
                 for (auto& dev : devicesCopy) {
                     if (dev.address.empty()) continue;
+
+                    // Flash this bezel's backlight while asking about it, so it's clear which one is meant
+                    std::optional<BacklightIdentifyBlinker> blinker;
+                    {
+                        std::string cleanAddr;
+                        canonicalize_mac(dev.address, cleanAddr);
+                        std::optional<ConnectedDevice> connected;
+                        {
+                            std::lock_guard<std::mutex> lk(g_ble.m);
+                            auto it = g_ble.connected.find(cleanAddr);
+                            if (it != g_ble.connected.end()) connected = it->second;
+                        }
+                        if (connected && connected->p.is_connected()) {
+                            blinker.emplace(connected->p, connected->service_uuid,
+                                            SimpleBLE::BluetoothUUID(g_settings.lightBrightnessCharacteristicUUID),
+                                            g_currentBrightness.load());
+                        }
+                    }
+
                     std::cout << "Device: " << dev.ble_name << " [" << dev.address << "] is currently: " << dev.instrument << "\n";
+                    std::cout << (blinker ? "   -> The BACKLIGHT of this bezel is now flashing.\n"
+                                          : "   -> (Not connected right now, so it can't flash.)\n");
                     std::cout << "Enter new role (P=PFD, M=MFD, R=RADIO), or any other key to keep: ";
-                    
-                    int wait_ms = 10000;
+
+                    // Wait (no timeout) for a key, so the bezel keeps flashing until a choice is made.
+                    // Leave early only on shutdown, or when a bezel dropped and needs reconnecting
+                    // (the reconnect runs in the console loop, which this prompt is blocking).
                     char choice = 0;
-                    while (wait_ms > 0 && !g_ble.shuttingDown) {
+                    bool aborted = false;
+                    while (true) {
+                        if (g_ble.shuttingDown || g_trigger_auto_reconnect) { aborted = true; break; }
                         if (_kbhit()) {
-                            choice = std::toupper(_getch());
+                            int key = _getch();
+                            if (key == 0 || key == 0xE0) { _getch(); continue; } // F-key/arrow: drop its 2nd byte, keep waiting
+                            choice = static_cast<char>(std::toupper(key));
                             std::cout << choice << "\n";
                             break;
                         }
                         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                        wait_ms -= 100;
                     }
-                    
-                    if (choice == 0) {
-                         std::cout << " Timeout.\n";
-                    } else if (choice == 'P' || choice == 'M' || choice == 'R') {
+                    if (blinker) blinker->stop(); // Stop flashing and restore the backlight
+                    if (aborted) {
+                        if (!g_ble.shuttingDown) std::cout << "\n[INFO] A device needs reconnecting - role assignment interrupted.\n";
+                        break;
+                    }
+
+                    if (choice == 'P' || choice == 'M' || choice == 'R') {
                          if (choice == 'P') dev.instrument = "PFD";
                          else if (choice == 'M') dev.instrument = "MFD";
                          else if (choice == 'R') dev.instrument = "RADIO";
@@ -2629,6 +2630,7 @@ void trigger_fast_reconnect() {
 
 // Helper function: Send backlight brightness level to all connected devices
 static void send_brightness_to_all(uint8_t level) {
+    g_currentBrightness = level;
     SimpleBLE::ByteArray data;
     data.push_back(level); 
 
