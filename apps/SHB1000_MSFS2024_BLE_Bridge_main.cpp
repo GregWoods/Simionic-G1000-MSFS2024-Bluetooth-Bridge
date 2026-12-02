@@ -787,7 +787,8 @@ void CALLBACK MyNativeDispatchProc(SIMCONNECT_RECV* pData, DWORD cbData, void* p
                     }
                     // ------------------------
 
-                    if (g_print_commands_to_console) {
+                    // Only while an orbit is flying - this data is polled every 500 ms and would flood the command print otherwise
+                    if (g_print_commands_to_console && g_orbit_active) {
                         std::cout << "[" << timestamp << "] [ORBIT] AP_MASTER=" << pOrbitData->autopilot_master 
                                   << " | AP_HDG=" << pOrbitData->autopilot_hdg_lock
                                   << " | DIST=" << orbit_distance_nm 
