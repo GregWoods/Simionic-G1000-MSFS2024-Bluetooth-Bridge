@@ -787,8 +787,12 @@ void CALLBACK MyNativeDispatchProc(SIMCONNECT_RECV* pData, DWORD cbData, void* p
                     }
                     // ------------------------
 
-                    // Only while an orbit is flying - this data is polled every 500 ms and would flood the command print otherwise
-                    if (g_print_commands_to_console && g_orbit_active) {
+                    // This data is polled ~10x per second (for the SimRate controller), so only print the status
+                    // while an orbit is flying, and then at most once per second
+                    static auto s_last_orbit_print = std::chrono::steady_clock::time_point{};
+                    auto print_now = std::chrono::steady_clock::now();
+                    if (g_print_commands_to_console && g_orbit_active && print_now - s_last_orbit_print >= std::chrono::seconds(1)) {
+                        s_last_orbit_print = print_now;
                         std::cout << "[" << timestamp << "] [ORBIT] AP_MASTER=" << pOrbitData->autopilot_master 
                                   << " | AP_HDG=" << pOrbitData->autopilot_hdg_lock
                                   << " | DIST=" << orbit_distance_nm 
@@ -834,7 +838,10 @@ void CALLBACK MyNativeDispatchProc(SIMCONNECT_RECV* pData, DWORD cbData, void* p
                             
                             int rounded_heading = static_cast<int>(std::round(target_heading));
                             
-                            if (g_print_commands_to_console) {
+                            // Only print when the heading actually changes (it's re-sent ~10x per second)
+                            static int s_last_printed_heading = -1;
+                            if (g_print_commands_to_console && rounded_heading != s_last_printed_heading) {
+                                s_last_printed_heading = rounded_heading;
                                 std::cout << "[" << timestamp << "] [ORBIT] -> New HDG: " << rounded_heading << " (Correction: +" << correction << "\370)" << std::endl;
                             }
 
