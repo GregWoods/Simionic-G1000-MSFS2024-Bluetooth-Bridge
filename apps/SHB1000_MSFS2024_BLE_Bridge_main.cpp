@@ -99,7 +99,7 @@ static std::filesystem::path get_executable_dir() {
 }
 
 std::atomic<bool> g_discoveryFinished{false}; // Is only set to true when the setup dialog is finished
-bool initialBrightnessSet = false;  // If the brightness of the backlight has been initially set
+std::atomic<bool> initialBrightnessSet{false};  // If the brightness of the backlight has been initially set
 std::atomic<bool> g_print_commands_to_console{false}; // If true, ble commands and mappings are printed to std::cout
 
 std::atomic<bool> g_trigger_auto_reconnect{false}; // Trigger flag for auto-reconnect
@@ -269,8 +269,16 @@ static std::unordered_map<std::string, LongPressState> g_longPress; // Key: devi
 
 // Stores the active Bluetooth connections to send commands (such as lights)
 static std::map<std::string, SimpleBLE::Peripheral> g_activePeripherals;
-// Backlight byte last sent to the bezels, so an identify-flash can restore it afterwards
+// Backlight byte chosen for the bezels (config default or the 0-4 keys); restored after an identify-flash
+// and when the simulator connects again
 static std::atomic<uint8_t> g_currentBrightness{0x00};
+// Set by the SimPing heartbeat: is the simulator (WASM module) connected? The backlights are off while it isn't.
+static std::atomic<bool> g_simConnected{false};
+
+// The backlight byte the bezels should show right now: the chosen brightness, or OFF while the sim isn't connected
+static uint8_t backlight_target() {
+    return g_simConnected ? g_currentBrightness.load() : level_to_brightness_byte(0);
+}
 
 static WASMIF* wasmPtr = nullptr;
 
@@ -1046,7 +1054,7 @@ void on_packet(const SimpleBLE::ByteArray& data, const std::string& address);
 // for the fast reconnect function
 void trigger_fast_reconnect();
 // for brightness control
-static void send_brightness_to_all(uint8_t level);
+static void send_brightness_to_all(uint8_t level, bool remember = true);
 
 
 // Helper function: Simulates keyboard inputs in the console for pre-assignment
@@ -2037,7 +2045,7 @@ int ble_run_session_scan_until_all_addresses(
         // Give a short pause so that the callbacks and internal BLE states are finished.
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         initialBrightnessSet = true;
-        send_brightness_to_all(g_settings.defaultBrightness);
+        send_brightness_to_all(backlight_target(), false); // Chosen brightness, or OFF while the sim isn't connected
     }
     else {
         std::cout << "[SYSTEM] Reconnect attempt was unfortunately unsuccessful."<< std::endl;
@@ -2262,11 +2270,13 @@ int ble_run_session_scan_until_all_addresses(
     if (!initialBrightnessSet && g_discoveryFinished && anyConnected) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1000));
        
-        send_brightness_to_all(g_settings.defaultBrightness);
-        initialBrightnessSet = true; 
+        // Set the flag first, so a sim connecting right now also turns the lights on (heartbeat thread)
+        initialBrightnessSet = true;
+        send_brightness_to_all(backlight_target(), false); // Config brightness, or OFF while the sim isn't connected
         {
             std::lock_guard<std::mutex> lock(g_consoleMutex);
-            std::cout << "\n[INFO] Brightness set from config." << std::endl;
+            if (g_simConnected) std::cout << "\n[INFO] Brightness set from config." << std::endl;
+            else std::cout << "\n[INFO] Backlights stay OFF until the simulator is connected." << std::endl;
             std::cout << "Press [1] Low ... [4] High for Backlight, [0]/[^] OFF.\n" << std::endl;
         }
     }
@@ -2463,7 +2473,7 @@ int ble_run_session_scan_until_all_addresses(
                         if (connected && connected->p.is_connected()) {
                             blinker.emplace(connected->p, connected->service_uuid,
                                             SimpleBLE::BluetoothUUID(g_settings.lightBrightnessCharacteristicUUID),
-                                            g_currentBrightness.load());
+                                            backlight_target());
                         }
                     }
 
@@ -2637,8 +2647,9 @@ void trigger_fast_reconnect() {
 }
 
 // Helper function: Send backlight brightness level to all connected devices
-static void send_brightness_to_all(uint8_t level) {
-    g_currentBrightness = level;
+// remember = false sends the level without making it the chosen brightness (e.g. OFF while the sim is away)
+static void send_brightness_to_all(uint8_t level, bool remember) {
+    if (remember) g_currentBrightness = level;
     SimpleBLE::ByteArray data;
     data.push_back(level); 
 
@@ -2906,6 +2917,13 @@ int main(int argc, char* argv[]) {
                     if (!was_connected) {
                         std::cout << "\n[OK] Connection to simulator (WASM module) established!" << std::endl;
                         was_connected = true;
+                        g_simConnected = true;
+                        // Backlights back on to the chosen brightness (only once setup has set them up -
+                        // before that the start-up code does it, and setup prompts may be flashing a bezel)
+                        if (initialBrightnessSet) {
+                            send_brightness_to_all(backlight_target(), false);
+                            std::cout << "[LIGHT] Simulator connected - backlights back on." << std::endl;
+                        }
                     }
                     // Keep the line active by querying a common variable every 5 seconds
                     if (check_counter % 5 == 0) {
@@ -2915,6 +2933,11 @@ int main(int argc, char* argv[]) {
                     if (was_connected) {
                         std::cout << "\n[SimPing] Lost Connection. Trying to reconnect..." << std::endl;
                         was_connected = false;
+                        g_simConnected = false;
+                        if (initialBrightnessSet) {
+                            send_brightness_to_all(backlight_target(), false); // OFF, keeping the chosen brightness
+                            std::cout << "[LIGHT] Simulator not connected - backlights OFF." << std::endl;
+                        }
                     }
                     
                     // Periodically try to restart / notify user we are still looking
