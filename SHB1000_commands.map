@@ -481,8 +481,9 @@ MFD_D3 = "0 (>O:XMLVAR_AS1000_DIRECTTO_MFD_Button_State) 0 (>B:AS1000_DIRECTTO_M
 
 # 5. CLR (Clear / Zurück)
 MFD_D6 = "1 (>O:XMLVAR_AS1000_CLR_MFD_Button_State) 1 (>B:AS1000_CLR_MFD_Set)"
-# Long press CLR: reset the map (centre the pan, then zoom). Untested.
-MFD_D6_L = "0 0 (>B:AS1000_RANGE_MFD_Set) 1 (>B:AS1000_RANGE_MFD_ZOOM)"
+# Long press CLR: go to the Navigation Map, like holding CLR on the real G1000 (the sim lacks this).
+# Outer FMS knob back to the first page group (MAP; the knob has end stops), then inner knob back to its first page.
+MFD_D6_L = "1 (>B:AS1000_FMS_LOWER_MFD_Dec) 1 (>B:AS1000_FMS_LOWER_MFD_Dec) 1 (>B:AS1000_FMS_LOWER_MFD_Dec) 1 (>B:AS1000_FMS_LOWER_MFD_Dec) 1 (>B:AS1000_FMS_LOWER_MFD_Dec) 1 (>B:AS1000_FMS_LOWER_MFD_Dec) 1 (>B:AS1000_FMS_LOWER_MFD_Dec) 1 (>B:AS1000_FMS_LOWER_MFD_Dec) 1 (>B:AS1000_FMS_UPPER_MFD_Dec) 1 (>B:AS1000_FMS_UPPER_MFD_Dec) 1 (>B:AS1000_FMS_UPPER_MFD_Dec) 1 (>B:AS1000_FMS_UPPER_MFD_Dec) 1 (>B:AS1000_FMS_UPPER_MFD_Dec) 1 (>B:AS1000_FMS_UPPER_MFD_Dec) 1 (>B:AS1000_FMS_UPPER_MFD_Dec) 1 (>B:AS1000_FMS_UPPER_MFD_Dec)"
 MFD_D7 = "0 (>O:XMLVAR_AS1000_CLR_MFD_Button_State) 0 (>B:AS1000_CLR_MFD_Set)"
 
 
