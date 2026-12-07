@@ -110,6 +110,13 @@ apply_common_settings(ble_scanner)
 install(TARGETS ble_scanner RUNTIME DESTINATION .)
 
 
+# hdg_tuner target (measures the MSFS heading bug to tune knob acceleration)
+add_executable(hdg_tuner "apps/hdg_tuner_main.cpp")
+target_link_libraries(hdg_tuner PRIVATE FSUIPC_WAPI::FSUIPC_WAPI Ws2_32) # static SimConnect needs Winsock
+apply_common_settings(hdg_tuner)
+install(TARGETS hdg_tuner RUNTIME DESTINATION .)
+
+
 # msfs_ble_bridge target (original bridge, configured via default.bleconfig)
 add_executable(msfs_ble_bridge
     "apps/msfs_ble_bridge_main.cpp"
