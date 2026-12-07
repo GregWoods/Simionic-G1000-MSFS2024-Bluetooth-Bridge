@@ -3034,7 +3034,7 @@ int main(int argc, char* argv[]) {
                     // Periodically try to restart / notify user we are still looking
                     if ((check_counter % 10 == 0 || start_now) && !was_connected) {
                         if (g_discoveryFinished) {
-                            std::cout << "[SimPing] Searching for WASM module. Is the simulator in cockpit mode?" << std::endl;
+                            std::cout << "[SimPing] Waiting for MSFS to start (FSUIPC WASM module needed)..." << std::endl;
                         }
                         wasmPtr->start();
                     }
