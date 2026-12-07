@@ -103,6 +103,8 @@ std::atomic<bool> initialBrightnessSet{false};  // If the brightness of the back
 std::atomic<bool> g_print_commands_to_console{false}; // If true, ble commands and mappings are printed to std::cout
 
 std::atomic<bool> g_trigger_auto_reconnect{false}; // Trigger flag for auto-reconnect
+std::atomic<bool> g_reconnect_in_progress{false};  // A fast reconnect (R or automatic) is running
+std::atomic<long long> g_last_reconnect_end{0};    // steady_clock ticks when the last fast reconnect finished
 
 struct HardwareDevice {
     std::string instrument; // PFD, MFD, RADIO
@@ -1063,7 +1065,7 @@ static void perform_role_switch(bool play_beep = true) {
 
 void on_packet(const SimpleBLE::ByteArray& data, const std::string& address);
 // for the fast reconnect function
-void trigger_fast_reconnect();
+void trigger_fast_reconnect(bool all_devices);
 // for brightness control
 static void send_brightness_to_all(uint8_t level, bool remember = true);
 
@@ -1403,6 +1405,13 @@ void update_last_session_snapshot() {
     }
 
     std::lock_guard<std::recursive_mutex> lock(g_devicesMutex);
+    // Keep the bezels already in the snapshot even if they are disconnected right now (e.g. a role swap while one
+    // is lost): otherwise a lost bezel would drop out of the snapshot and never be looked for again.
+    for (auto const& [role, mac] : lastSessionDevices) {
+        if (std::find(connectedMacs.begin(), connectedMacs.end(), mac) == connectedMacs.end()) {
+            connectedMacs.push_back(mac);
+        }
+    }
     lastSessionDevices.clear();
     for (const auto& cleanMac : connectedMacs) {
         // We search for the actual role in the g_knownDevices list,
@@ -2568,8 +2577,12 @@ int ble_run_session_scan_until_all_addresses(
 
             if (ch == 'r' || ch == 'R') {
                 std::cout << "\n[RECONNECT] Starting fast reconnect attempt..." << std::endl;
+                // Simulator too: close and reopen the native SimConnect connection, which also restarts WAPI
+                std::cout << "[RECONNECT] Reconnecting to the simulator..." << std::endl;
+                g_request_native_reset = true;
+                g_request_wasm_restart = true; // In case the native connection isn't open right now
                 // We stay in the main loop and only call the fast logic
-                trigger_fast_reconnect(); 
+                trigger_fast_reconnect(true);
             }
 
             if (ch == '?') {
@@ -2599,8 +2612,8 @@ int ble_run_session_scan_until_all_addresses(
 
         if (g_trigger_auto_reconnect) {
             g_trigger_auto_reconnect = false;
-            std::cout << "\n[AUTO-RECONNECT] Initiating fast reconnect after connection loss..." << std::endl;
-            trigger_fast_reconnect();
+            std::cout << "\n[AUTO-RECONNECT] Looking for missing bezel(s)..." << std::endl;
+            trigger_fast_reconnect(false);
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -2609,9 +2622,34 @@ int ble_run_session_scan_until_all_addresses(
     return 0;
 }
 
-// Function to trigger a fast reconnect to lost Bluetooth devices based on the session snapshot.
+// Disconnects peripherals in the background and waits (up to timeout) until every disconnect() has returned.
+// A bezel only advertises again once it is really disconnected, so scanning before that would miss it.
+static void disconnect_and_wait(const std::vector<SimpleBLE::Peripheral>& peripherals, std::chrono::milliseconds timeout) {
+    if (peripherals.empty()) return;
+    auto done = std::make_shared<std::atomic<int>>(0);
+    for (const auto& peripheral : peripherals) {
+        // Detached: a WinRT disconnect can hang, and must not hold up the console loop for good
+        std::thread([p = peripheral, done]() mutable {
+            try {
+                if (p.is_connected()) p.disconnect();
+            } catch (...) {}
+            (*done)++;
+        }).detach();
+    }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (*done < (int)peripherals.size() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (*done < (int)peripherals.size()) {
+        std::cout << "[RECONNECT] A disconnect is still pending - searching anyway." << std::endl;
+    }
+}
+
+// Function to trigger a fast reconnect to Bluetooth devices based on the session snapshot.
+// all_devices = true (key R): drop and reconnect every bezel. false (automatic): only look for the bezels
+// that are not connected, and leave the working ones alone.
 // Called from the console loop; returns to it once the reconnect attempt is finished.
-void trigger_fast_reconnect() {
+void trigger_fast_reconnect(bool all_devices) {
     // Copy the snapshot (guarded by g_devicesMutex)
     std::map<std::string, std::string> snapshot;
     {
@@ -2619,42 +2657,57 @@ void trigger_fast_reconnect() {
         snapshot = lastSessionDevices;
     }
     if (snapshot.empty()) return;
-    std::cout << "[RECONNECT] Disconnecting old devices asynchronously" << std::endl;
 
-    // 1. Take the old connections out of the shared maps, so we have room for the new objects
-    std::map<std::string, SimpleBLE::Peripheral> oldPeripherals;
+    g_reconnect_in_progress = true;
+
+    // 1. Take the connections to be replaced out of the shared maps, so we have room for the new objects
+    std::vector<SimpleBLE::Peripheral> oldPeripherals;
+    std::unordered_set<std::string> macsToFind;
     {
         std::lock_guard<std::mutex> lk(g_ble.m);
-        oldPeripherals.swap(g_activePeripherals);
-        g_ble.connected.clear();
+        for (auto const& [role, mac] : snapshot) {
+            if (!all_devices && g_ble.connected.count(mac)) continue; // Still connected: leave it alone
+            macsToFind.insert(mac);
+            auto it = g_activePeripherals.find(mac);
+            if (it != g_activePeripherals.end()) {
+                oldPeripherals.push_back(it->second);
+                g_activePeripherals.erase(it);
+            }
+            g_ble.connected.erase(mac);
+        }
     }
 
-    for (auto& [role, peripheral] : oldPeripherals) {
-        std::thread([p = peripheral]() mutable {
-                try {
-                    if (p.is_connected()) {
-                        p.disconnect();
-                    }
-                } catch (...) {}
-            }).detach(); // Run in the background
+    if (!macsToFind.empty()) {
+        if (!oldPeripherals.empty()) {
+            std::cout << "[RECONNECT] Disconnecting " << oldPeripherals.size() << " old connection(s)..." << std::endl;
+            disconnect_and_wait(oldPeripherals, std::chrono::seconds(5));
+        }
+
+        // A short pause (0.5s) for the Bluetooth stack
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::cout << "[RECONNECT] Starting targeted search for reconnect..." << std::endl;
+        ble_run_session_scan_until_all_addresses(
+            macsToFind,
+            g_settings.characteristicUUID, // UUID from global config
+            on_packet,                      // Callback handler
+            true                            // Is Fast Reconnect: only reconnects, then returns
+        );
+
+        // Say which bezels are still missing; the health check keeps looking for them
+        std::vector<std::string> missing;
+        {
+            std::lock_guard<std::mutex> lk(g_ble.m);
+            for (auto const& [role, mac] : snapshot) {
+                if (!g_ble.connected.count(mac)) missing.push_back(role + " (" + mac + ")");
+            }
+        }
+        for (const auto& m : missing) {
+            std::cout << "[RECONNECT] Not found: " << m << ". Will keep trying in the background." << std::endl;
+        }
     }
 
-    // 2. Prepare structure (unordered_set)
-    std::unordered_set<std::string> macsToFind;
-    for (auto const& [role, mac] : snapshot) {
-        macsToFind.insert(mac); // Pulls the MACs from the map for ble_run... function
-    }
-    
-    // A short pause (0.5s) for the Bluetooth stack
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    std::cout << "[RECONNECT] Starting targeted search for reconnect..." << std::endl;
-    ble_run_session_scan_until_all_addresses(
-        macsToFind, 
-        g_settings.characteristicUUID, // UUID from global config
-        on_packet,                      // Callback handler
-        true                            // Is Fast Reconnect: only reconnects, then returns
-    );
-
+    g_last_reconnect_end = std::chrono::steady_clock::now().time_since_epoch().count();
+    g_reconnect_in_progress = false;
 }
 
 // Helper function: Send backlight brightness level to all connected devices
@@ -2994,13 +3047,21 @@ int main(int argc, char* argv[]) {
     // >>> END HEARTBEAT <<<
 
     // >>> BLE DEVICE HEALTH CHECK THREAD <<<
+    // Every 2 s: ping the connected bezels and drop any that stopped responding. Then, if a bezel of this session
+    // isn't connected (just lost, or missed by an earlier reconnect), ask the console loop to look for it:
+    // straight away after a loss, then with growing pauses (5 s ... 60 s) while it stays missing.
     std::thread bleHealthCheckThread([&]() {
+        int retry_delay_s = 0; // Pause after the last reconnect before searching again for a missing bezel
         while (true) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
             if (g_ble.shuttingDown) break;
 
             // Only check connected devices if setup is complete
             if (!g_discoveryFinished) {
+                continue;
+            }
+            // A reconnect is due or running: wait for its result
+            if (g_trigger_auto_reconnect || g_reconnect_in_progress) {
                 continue;
             }
 
@@ -3011,38 +3072,73 @@ int main(int argc, char* argv[]) {
                     peripherals_to_check.push_back({mac, device.p});
                 }
             }
-            if (peripherals_to_check.empty()) {
+
+            std::vector<SimpleBLE::Peripheral> lost;
+            for (auto& [mac, p] : peripherals_to_check) {
+                bool ok = p.is_connected();
+                if (ok) {
+                    try {
+                        // Attempt to read the Generic Device Name (Service 1800, Characteristic 2A00)
+                        // Throws if device disconnected abruptly or response times out
+                        p.read("00001800-0000-1000-8000-00805f9b34fb", "00002a00-0000-1000-8000-00805f9b34fb");
+                    } catch (const std::exception&) {
+                        ok = false;
+                        std::lock_guard<std::mutex> lock(g_consoleMutex);
+                        std::cout << "\n[BLE-PING] Device " << p.identifier() << " [" << mac << "] stopped responding!" << std::endl;
+                    }
+                } else {
+                    std::lock_guard<std::mutex> lock(g_consoleMutex);
+                    std::cout << "\n[BLE-PING] Device " << p.identifier() << " [" << mac << "] is no longer connected!" << std::endl;
+                }
+                if (!ok) {
+                    // Drop only this bezel; the others keep working while it is looked for
+                    {
+                        std::lock_guard<std::mutex> lock(g_ble.m);
+                        g_ble.connected.erase(mac);
+                        g_activePeripherals.erase(mac);
+                    }
+                    lost.push_back(p);
+                }
+            }
+            for (auto& peripheral : lost) {
+                std::thread([p = peripheral]() mutable {
+                    try { if (p.is_connected()) p.disconnect(); } catch (...) {}
+                }).detach();
+            }
+
+            // Is any bezel of this session missing?
+            std::vector<std::string> snapshotMacs;
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_devicesMutex);
+                for (auto const& [role, mac] : lastSessionDevices) snapshotMacs.push_back(mac);
+            }
+            bool any_missing = false;
+            {
+                std::lock_guard<std::mutex> lock(g_ble.m);
+                for (const auto& mac : snapshotMacs) {
+                    if (!g_ble.connected.count(mac)) { any_missing = true; break; }
+                }
+            }
+            if (!any_missing) {
+                retry_delay_s = 0;
                 continue;
             }
 
-            bool connection_lost = false;
-            for (auto& [mac, p] : peripherals_to_check) {
-                if (p.is_connected()) {
-                    try {
-                        // Attempt to read the Generic Device Name (Service 1800, Characteristic 2A00)
-                        p.read("00001800-0000-1000-8000-00805f9b34fb", "00002a00-0000-1000-8000-00805f9b34fb");
-                    } catch (const std::exception&) {
-                        // Throws if device disconnected abruptly or response times out
-                        {
-                            std::lock_guard<std::mutex> lock(g_consoleMutex);
-                            std::cout << "\n[BLE-PING] Device " << p.identifier() << " [" << mac << "] stopped responding!" << std::endl;
-                        }
-                        connection_lost = true;
-                        break; 
-                    }
-                } else {
-                    // It already knows it's disconnected
-                    {
-                        std::lock_guard<std::mutex> lock(g_consoleMutex);
-                        std::cout << "\n[BLE-PING] Device " << p.identifier() << " [" << mac << "] is no longer connected!" << std::endl;
-                    }
-                    connection_lost = true;
-                    break;
-                }
-            }
-
-            if (connection_lost && !g_trigger_auto_reconnect) {
+            if (!lost.empty()) {
+                // Just lost: search straight away (this also ends a role-assignment prompt, which blocks the loop)
                 g_trigger_auto_reconnect = true;
+                retry_delay_s = 5;
+                continue;
+            }
+            // Still missing from before: retry later, but don't break into a setup prompt for it
+            if (g_interactive_prompt_active) {
+                continue;
+            }
+            auto since_last = std::chrono::steady_clock::now().time_since_epoch()
+                            - std::chrono::steady_clock::duration(g_last_reconnect_end.load());
+            if (since_last >= std::chrono::seconds(retry_delay_s)) {
+                g_trigger_auto_reconnect = true;
+                retry_delay_s = (retry_delay_s == 0) ? 5 : (std::min)(retry_delay_s * 2, 60);
             }
         }
     });
