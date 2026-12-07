@@ -35,8 +35,8 @@ PFD_54 = "(>B:AS1000_NAV_PUSH_PFD_PUSH)"
 PFD_55 = unassigned
 
 # PFD HDG Encdr
-PFD_45 = "(>K:HEADING_BUG_DEC)"
-PFD_44 = "(>K:HEADING_BUG_INC)"
+PFD_45 = "(>K:HEADING_BUG_DEC)" fast
+PFD_44 = "(>K:HEADING_BUG_INC)" fast
 
 # TODO: Investigate a fast turn rate option to inc/dec by 5 degrees
 
@@ -192,8 +192,8 @@ PFD_67 = "1 (>H:AS1000_PFD_BARO_DEC)"
 PFD_66 = "1 (>H:AS1000_PFD_BARO_INC)"
 
 # PFD CRS Encdr
-PFD_69 = "1 (>B:AS1000_COURSE_PFD_Dec)"
-PFD_68 = "1 (>B:AS1000_COURSE_PFD_Inc)"
+PFD_69 = "1 (>B:AS1000_COURSE_PFD_Dec)" fast
+PFD_68 = "1 (>B:AS1000_COURSE_PFD_Inc)" fast
 
 # PFD CRS Push
 PFD_70 = "(>B:AS1000_COURSE_PUSH_PFD_PUSH)"
@@ -288,8 +288,8 @@ MFD_54 = "(>B:AS1000_NAV_PUSH_MFD_PUSH)"
 MFD_55 = unassigned
 
 # MFD HDG Encdr
-MFD_45 = "(>K:HEADING_BUG_DEC)"
-MFD_44 = "(>K:HEADING_BUG_INC)"
+MFD_45 = "(>K:HEADING_BUG_DEC)" fast
+MFD_44 = "(>K:HEADING_BUG_INC)" fast
 
 # MFD HDG Push
 MFD_56 = "(>B:AS1000_HEADING_SYNC_MFD_PUSH)"
@@ -416,8 +416,8 @@ MFD_67 = "1 (>H:AS1000_MFD_BARO_DEC)"
 MFD_66 = "1 (>H:AS1000_MFD_BARO_INC)"
 
 # MFD CRS Encdr
-MFD_69 = "1 (>B:AS1000_COURSE_MFD_Dec)"
-MFD_68 = "1 (>B:AS1000_COURSE_MFD_Inc)"
+MFD_69 = "1 (>B:AS1000_COURSE_MFD_Dec)" fast
+MFD_68 = "1 (>B:AS1000_COURSE_MFD_Inc)" fast
 
 # MFD CRS Push
 MFD_70 = "(>B:AS1000_COURSE_PUSH_MFD_PUSH)"

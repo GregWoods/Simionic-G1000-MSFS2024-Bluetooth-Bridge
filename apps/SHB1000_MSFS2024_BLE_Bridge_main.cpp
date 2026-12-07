@@ -148,9 +148,15 @@ static void from_json(const json& j, HardwareDevice& dev) {
 static std::recursive_mutex g_devicesMutex;
 static std::vector<HardwareDevice> g_knownDevices;
 
-// Stores the history (the last 5 timestamps) of the calls per role and dial/button (BLE threads, guarded by g_inputTimesMutex)
+// Fast-turn history: the last 5 packets per role and knob direction, for map lines marked "fast"
+// (BLE threads, guarded by g_inputTimesMutex)
+struct TurnPacket {
+    std::chrono::steady_clock::time_point time;
+    int clicks;     // Clicks (repeated bytes) in this packet
+    int multiplier; // Steps per click this packet was counted with
+};
 static std::mutex g_inputTimesMutex;
-static std::unordered_map<std::string, std::vector<std::chrono::steady_clock::time_point>> last_input_times;
+static std::unordered_map<std::string, std::deque<TurnPacket>> last_input_times;
 
 // This vector holds the snapshot of the last successful connection (guarded by g_devicesMutex)
 std::map<std::string, std::string> lastSessionDevices; // Key: Role, Value: MAC
@@ -186,12 +192,18 @@ struct GlobalSettings {
     std::string characteristicUUID;                 // Bluetooth data characteristic UUID for button data
     std::string lightBrightnessCharacteristicUUID;  // Bluetooth data characteristic UUID for backlight control
     uint8_t defaultBrightness = 0x00;   // Default backlight byte (0x00 = level 4, fully on) - converted from the 0-4 level in the config
-    // For rotary encoder acceleration:
-    int fastTurnSensitivity1 = 250; // Threshold for brisk turning (ms)
-    int fastTurnSensitivity2 = 130; // Threshold for fast turning (ms)
-    int fastTurnIncrements1 = 2;    // Steps for brisk turning
-    int fastTurnIncrements2 = 5;    // Steps for fast turning
+    // For rotary encoder acceleration (only map lines marked "fast"). The SHB1000 reports every detent up to
+    // ~20 clicks/s but loses about half of them on fast turns (a half turn of HDG: 16 clicks slow, 8-9 fast).
+    // The clicks that do arrive then come at 25+/s, so counting them x2 there restores the movement.
+    int fastTurnSensitivity1 = 40;  // Average ms per click at or below which a turn is fast (40 ms = 25 clicks/s)
+    int fastTurnSensitivity2 = 0;   // Optional second, faster band (ms per click); 0 = off
+    int fastTurnIncrements1 = 2;    // Steps per click for a fast turn
+    int fastTurnIncrements2 = 3;    // Steps per click in the second band
     int newTurnPause = 500;         // Pause in ms, after which a turn is considered new
+    // Bounce filter (fast lines only): at speed the encoder sometimes reports 1-2 clicks the wrong way mid-turn
+    // (5-10% of fast-turn clicks). A real reversal needs a stop first, which takes well over this window.
+    int bounceMaxClicks = 2;        // At most this many opposite clicks are ignored ...
+    int bounceWindowMs = 150;       // ... when they arrive within this time of a fast click the other way
     
     // For orbit feature
     double orbitRadius = 5.0;            // NM distance to trigger orbit
@@ -243,8 +255,13 @@ private:
     bool previous_;
 };
 
+// One line of the command map
+struct MapEntry {
+    std::string command;
+    bool fast = false; // Line ends in the "fast" flag: fast-turn acceleration and bounce filter on
+};
 // Structure for the commands: Key (e.g. "PFD_C0") -> Command
-using CommandMap = std::unordered_map<std::string, std::string>;
+using CommandMap = std::unordered_map<std::string, MapEntry>;
 // The active command map. load_command_map() (SimConnect/console threads) builds a new map and swaps it in,
 // while on_packet() (BLE threads) reads it - so it's published as an immutable snapshot under a mutex.
 static std::mutex g_commandMapMutex;
@@ -1228,6 +1245,8 @@ bool load_master_config(const std::string& filename) {
             g_settings.fastTurnIncrements1 = shb.value("fastTurnIncrements1", g_settings.fastTurnIncrements1);
             g_settings.fastTurnIncrements2 = shb.value("fastTurnIncrements2", g_settings.fastTurnIncrements2);
             g_settings.newTurnPause = shb.value("newTurnPause", g_settings.newTurnPause);
+            g_settings.bounceMaxClicks = shb.value("bounceMaxClicks", g_settings.bounceMaxClicks);
+            g_settings.bounceWindowMs = shb.value("bounceWindowMs", g_settings.bounceWindowMs);
             
             g_settings.orbitRadius = shb.value("orbitRadius", g_settings.orbitRadius);
             g_settings.orbitHeadingCorrectionFar = shb.value("orbitHeadingCorrectionFar", g_settings.orbitHeadingCorrectionFar);
@@ -1314,12 +1333,31 @@ bool load_command_map(const std::string& filename) {
             std::transform(keyStr.begin(), keyStr.end(), keyStr.begin(),
                 [](unsigned char c){ return std::toupper(c); });
 
-            // 2. Remove quotes, if present
+            // 2. Remove quotes, if present. Flags may follow the closing quote, e.g.
+            //    PFD_44 = "(>K:HEADING_BUG_INC)" fast
             bool quoted = false;
-            if (command.size() >= 2 && command.front() == '"' && command.back() == '"') {
-                command = command.substr(1, command.size() - 2);
-                trim(command); // In case there were still spaces inside the quotes
-                quoted = true;
+            bool fast = false;
+            if (command.size() >= 2 && command.front() == '"') {
+                size_t closing = command.find('"', 1);
+                if (closing != std::string::npos) {
+                    std::string flags = command.substr(closing + 1);
+                    command = command.substr(1, closing - 1);
+                    trim(command); // In case there were still spaces inside the quotes
+                    quoted = true;
+
+                    size_t comment = flags.find('#');
+                    if (comment != std::string::npos) flags = flags.substr(0, comment);
+                    std::istringstream flagStream(flags);
+                    std::string flag;
+                    while (flagStream >> flag) {
+                        if (to_lower(flag) == "fast") {
+                            fast = true;
+                        } else {
+                            std::cerr << "[WARNING] " << filename << ": unknown flag '" << flag << "' on " << keyStr
+                                      << " (expected: fast) - ignored." << std::endl;
+                        }
+                    }
+                }
             }
 
             // An unquoted "unassigned" placeholder means "no mapping" - don't send it to the sim
@@ -1330,7 +1368,7 @@ bool load_command_map(const std::string& filename) {
             // 3. Save into the map
             // We use the full string as key, e.g. "PFD_C0" or "PFD_C0_L"
             if (!keyStr.empty() && !command.empty()) {
-                (*newMap)[keyStr] = command;
+                (*newMap)[keyStr] = MapEntry{command, fast};
             }
         }
     }
@@ -1422,47 +1460,75 @@ static void reset_input_history(const std::string& inputKey) {
     last_input_times.erase(inputKey);
 }
 
-// Records an input and returns how many times its command should be sent (fast-turn acceleration)
-static int record_input_and_get_repetitions(const std::string& inputKey) {
+// Fast-turn acceleration, for map lines marked "fast". Records a packet of `clicks` clicks of one knob direction
+// and returns how many steps to send for it.
+// Speed is the average time per click over the knob's last few packets - not the packet size: the bezel bunches
+// clicks unevenly, so even slow turns arrive in packets of 3-5. The first packet of a turn can't be timed, so it
+// counts x1; once a later packet shows the turn is fast, the steps the earlier packets missed are added
+// (catch-up), so a fast turn doesn't feel like it ramps up.
+struct TurnSteps {
+    int steps;      // Total to send: multiplier x clicks + catch_up
+    int multiplier; // Steps per click for this packet
+    int catch_up;   // Extra steps for earlier packets of this turn
+};
+static TurnSteps record_fast_turn(const std::string& inputKey, int clicks, std::chrono::steady_clock::time_point now) {
     std::lock_guard<std::mutex> lock(g_inputTimesMutex);
-    auto now = std::chrono::steady_clock::now();
-
     auto& history = last_input_times[inputKey];
 
-    // If the last input is older than config value, we consider it a new turn movement and clear the history (smoothing reset).
-    if (!history.empty()) {
-        auto time_since_last = std::chrono::duration_cast<std::chrono::milliseconds>(now - history.back()).count();
-        if (time_since_last > g_settings.newTurnPause) {
-            history.clear();
-        }
+    // A pause longer than newTurnPause starts a new turn
+    if (!history.empty() &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - history.back().time).count() > g_settings.newTurnPause) {
+        history.clear();
     }
+    history.push_back(TurnPacket{now, clicks, 1});
+    if (history.size() > 5) history.pop_front();
 
-    history.push_back(now);
-
-    // Keep a maximum of the last 5 timestamps in the buffer
-    if (history.size() > 5) {
-        history.erase(history.begin());
-    }
-
-    int repetitions = 1; // Count as 1 step by default
-
-    // Only with 2 or more stored timestamps can we calculate an average difference
+    int multiplier = 1;
     if (history.size() >= 2) {
-        auto total_diff = std::chrono::duration_cast<std::chrono::milliseconds>(history.back() - history.front()).count();
-        auto avg_diff = total_diff / static_cast<long long>(history.size() - 1);
-
-        // Two-stage threshold for turning
-        if (avg_diff > 0 && avg_diff <= g_settings.fastTurnSensitivity2) {
-            repetitions = g_settings.fastTurnIncrements2; // Steps for fast turning
-        } else if (avg_diff > 0 && avg_diff <= g_settings.fastTurnSensitivity1) {
-            repetitions = g_settings.fastTurnIncrements1; // Steps for brisk turning
+        // The clicks of the first packet in the window arrived before its timestamp, so they don't count
+        int later_clicks = 0;
+        for (size_t i = 1; i < history.size(); i++) later_clicks += history[i].clicks;
+        double avg_ms = std::chrono::duration<double, std::milli>(history.back().time - history.front().time).count()
+                      / later_clicks;
+        if (avg_ms > 0 && g_settings.fastTurnSensitivity2 > 0 && avg_ms <= g_settings.fastTurnSensitivity2) {
+            multiplier = g_settings.fastTurnIncrements2;
+        } else if (avg_ms > 0 && g_settings.fastTurnSensitivity1 > 0 && avg_ms <= g_settings.fastTurnSensitivity1) {
+            multiplier = g_settings.fastTurnIncrements1;
         }
     }
-    return repetitions;
+    history.back().multiplier = multiplier;
+
+    int catch_up = 0;
+    for (size_t i = 0; i + 1 < history.size(); i++) {
+        if (history[i].multiplier < multiplier) {
+            catch_up += (multiplier - history[i].multiplier) * history[i].clicks;
+            history[i].multiplier = multiplier;
+        }
+    }
+    return TurnSteps{multiplier * clicks + catch_up, multiplier, catch_up};
 }
 
-// Handler for incoming Bluetooth packets from the devices
+// Bounce filter, for map lines marked "fast": a few clicks against a knob that is turning fast the other way
+// right now are encoder bounce, not a reversal. Knob directions come in pairs (e.g. HDG 0x44 / 0x45), so the
+// other direction is byte ^ 1. Only fast lines keep a history, and a multiplier > 1 means that turn is fast.
+static bool is_turn_bounce(const std::string& role, uint8_t rawByte, int clicks, std::chrono::steady_clock::time_point now) {
+    if (clicks > g_settings.bounceMaxClicks) return false;
+    std::lock_guard<std::mutex> lock(g_inputTimesMutex);
+    auto it = last_input_times.find(role + "_" + std::to_string(rawByte ^ 1));
+    if (it == last_input_times.end() || it->second.empty()) return false;
+    const TurnPacket& last = it->second.back();
+    return last.multiplier > 1 &&
+           std::chrono::duration_cast<std::chrono::milliseconds>(now - last.time).count() <= g_settings.bounceWindowMs;
+}
+
+static void handle_input(const std::string& cleanMac, const std::string& role, uint8_t rawByte, int clicks);
+
+// Handler for incoming Bluetooth packets from the devices.
+// Every byte counts: a fast knob turn batches several clicks into one notification, each repeating the knob's
+// code (e.g. 27 27 27 27). A run of the same byte is handled as one input with a click count.
 void on_packet(const SimpleBLE::ByteArray& bytes, const std::string& devTag) {
+    if (bytes.empty()) return;
+
     // 1. Normalize MAC
     std::string cleanMac;
     canonicalize_mac(devTag, cleanMac);
@@ -1477,7 +1543,18 @@ void on_packet(const SimpleBLE::ByteArray& bytes, const std::string& devTag) {
     std::string role = find_role_for_mac(cleanMac);
     if (role.empty()) return;
 
-    uint8_t rawByte = (uint8_t)bytes[0];
+    size_t i = 0;
+    while (i < bytes.size()) {
+        size_t j = i;
+        while (j < bytes.size() && bytes[j] == bytes[i]) j++;
+        handle_input(cleanMac, role, (uint8_t)bytes[i], (int)(j - i));
+        i = j;
+    }
+}
+
+// Handles one input: `clicks` repeats of the same byte from one packet
+static void handle_input(const std::string& cleanMac, const std::string& role, uint8_t rawByte, int clicks) {
+    const auto now = std::chrono::steady_clock::now();
 
     // --- Generic Long Press Evaluation (Release check) ---
     // Evaluated unconditionally before mapping checks since release bytes might not be mapped
@@ -1502,6 +1579,44 @@ void on_packet(const SimpleBLE::ByteArray& bytes, const std::string& devTag) {
         }
     }
 
+    std::stringstream key_stream;
+    key_stream << role << "_" << std::hex << std::uppercase << std::setw(2) << std::setfill('0') << (int)rawByte;
+    std::string shortKey = key_stream.str();
+    std::string longKey = shortKey + "_L";
+    
+    if (g_print_commands_to_console) {
+        std::cout << "[DEBUG] Looking for key: '" << shortKey << "'" << (clicks > 1 ? " x" + std::to_string(clicks) : "") << std::endl;
+    }
+
+    std::string command = "";
+    bool has_short_command = false;
+    bool fast = false; // The short command's line is marked "fast"
+    const auto commandMap = get_command_map(); // Snapshot: stays valid even if the map is reloaded meanwhile
+    auto itShort = commandMap->find(shortKey);
+    if (itShort != commandMap->end()) {
+        command = itShort->second.command;
+        fast = itShort->second.fast;
+        has_short_command = true;
+    }
+
+    std::string longCommand = "";
+    bool has_long_command = false;
+    auto itLong = commandMap->find(longKey);
+    if (itLong != commandMap->end()) {
+        longCommand = itLong->second.command;
+        has_long_command = true;
+    }
+
+    // Wrong-way clicks while this knob turns fast the other way (checked before the history reset below,
+    // which would otherwise clear the other direction's history for odd bytes)
+    if (fast && is_turn_bounce(role, rawByte, clicks, now)) {
+        if (g_print_commands_to_console) {
+            std::cout << "[COMMAND] " << role << " byte 0x" << std::hex << std::uppercase << (int)rawByte << std::nouppercase << std::dec
+                      << " x" << clicks << " ignored (bounce during fast turn)\n";
+        }
+        return;
+    }
+
     // Fast-turn acceleration must only apply to encoders, not buttons.
     // A button sends its release byte (press byte + 1) before it can be pressed again; an encoder turn doesn't.
     // So any byte B ends the acceleration history of B-1: pressing a toggle twice quickly never accelerates,
@@ -1510,37 +1625,22 @@ void on_packet(const SimpleBLE::ByteArray& bytes, const std::string& devTag) {
         reset_input_history(role + "_" + std::to_string(rawByte - 1));
     }
 
-    std::stringstream key_stream;
-    key_stream << role << "_" << std::hex << std::uppercase << std::setw(2) << std::setfill('0') << (int)rawByte;
-    std::string shortKey = key_stream.str();
-    std::string longKey = shortKey + "_L";
-    
-    if (g_print_commands_to_console) {
-        std::cout << "[DEBUG] Looking for key: '" << shortKey << "'" << std::endl;
-    }
-
-    std::string command = "";
-    bool has_short_command = false;
-    const auto commandMap = get_command_map(); // Snapshot: stays valid even if the map is reloaded meanwhile
-    auto itShort = commandMap->find(shortKey);
-    if (itShort != commandMap->end()) {
-        command = itShort->second;
-        has_short_command = true;
-    }
-
-    std::string longCommand = "";
-    bool has_long_command = false;
-    auto itLong = commandMap->find(longKey);
-    if (itLong != commandMap->end()) {
-        longCommand = itLong->second;
-        has_long_command = true;
-    }
-
     if (has_short_command || has_long_command) {
             
-            // Speedy dial turn functionality ---
-            // Key to identify exactly this button of this device
-            int repetitions = record_input_and_get_repetitions(role + "_" + std::to_string(rawByte));
+            // One step per click; lines marked "fast" accelerate fast turns
+            int repetitions = clicks;
+            std::string steps_detail; // For the console, e.g. " (x6: 3 clicks, fast x2)"
+            if (fast) {
+                TurnSteps t = record_fast_turn(role + "_" + std::to_string(rawByte), clicks, now);
+                repetitions = t.steps;
+                if (t.steps > 1) {
+                    steps_detail = " (x" + std::to_string(t.steps) + ": " + std::to_string(clicks) + (clicks > 1 ? " clicks" : " click")
+                                 + (t.multiplier > 1 ? ", fast x" + std::to_string(t.multiplier) : "")
+                                 + (t.catch_up > 0 ? ", +" + std::to_string(t.catch_up) + " catch-up" : "") + ")";
+                }
+            } else if (clicks > 1) {
+                steps_detail = " (x" + std::to_string(clicks) + ")";
+            }
 
             // COMBO LOGIC for 0x5E (FLC) and 0x5A (VS)
             if (rawByte == 0x5E || rawByte == 0x5A) {
@@ -1551,7 +1651,7 @@ void on_packet(const SimpleBLE::ByteArray& bytes, const std::string& devTag) {
                     first_key_time_ticks = std::chrono::steady_clock::now().time_since_epoch().count();
                     
                     // Launch timeout worker
-                    std::thread([rawByte, command, repetitions, role]() {
+                    std::thread([rawByte, command, repetitions, role, steps_detail]() {
                         std::this_thread::sleep_for(COMBO_WINDOW);
                         if (pending_first_key.load() == rawByte) {
                             // Timeout expired
@@ -1567,9 +1667,7 @@ void on_packet(const SimpleBLE::ByteArray& bytes, const std::string& devTag) {
 
                                 std::cout << "[" << std::put_time(&now_tm, "%H:%M:%S") << "." << std::setfill('0') << std::setw(3) << now_ms.count() << "] "
                                           << "[COMMAND] " << role << " mapped byte 0x" << std::hex << std::uppercase << (int)rawByte << std::nouppercase << std::dec << " to: " << command;
-                                if (repetitions > 1) {
-                                    std::cout << " (x" << repetitions << ")";
-                                }
+                                std::cout << steps_detail;
                                 std::cout << "\n";
                             }
                             for(int i = 0; i < repetitions; ++i) {
@@ -1644,12 +1742,10 @@ void on_packet(const SimpleBLE::ByteArray& bytes, const std::string& devTag) {
                 if (g_print_commands_to_console) {
                     // Formatting rawByte as hex
                     std::cout << "[COMMAND] " << role << " mapped byte 0x" << std::hex << std::uppercase << (int)rawByte << std::nouppercase << std::dec << " to: " << command;
-                    if (repetitions > 1) {
-                        std::cout << " (x" << repetitions << ")";
-                    }
+                    std::cout << steps_detail;
                     std::cout << "\n";
                 }
-                // Send the command now 1x for slow or 5x for fast turning
+                // Send the command once per step
                 for(int i = 0; i < repetitions; ++i) {
                     send_calc_code_safely(command);
                 }
