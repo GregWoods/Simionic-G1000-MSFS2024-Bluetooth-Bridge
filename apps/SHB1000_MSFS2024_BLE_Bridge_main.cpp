@@ -192,10 +192,11 @@ struct GlobalSettings {
     std::string characteristicUUID;                 // Bluetooth data characteristic UUID for button data
     std::string lightBrightnessCharacteristicUUID;  // Bluetooth data characteristic UUID for backlight control
     uint8_t defaultBrightness = 0x00;   // Default backlight byte (0x00 = level 4, fully on) - converted from the 0-4 level in the config
-    // For rotary encoder acceleration (only map lines marked "fast"). The SHB1000 reports every detent up to
-    // ~20 clicks/s but loses about half of them on fast turns (a half turn of HDG: 16 clicks slow, 8-9 fast).
-    // The clicks that do arrive then come at 25+/s, so counting them x2 there restores the movement.
-    int fastTurnSensitivity1 = 40;  // Average ms per click at or below which a turn is fast (40 ms = 25 clicks/s)
+    // For rotary encoder acceleration (only map lines marked "fast"). Off by default: measured in MSFS with
+    // hdg_tuner, a fast half turn of HDG still delivers ~15 of its 17 clicks once every byte of a packet is
+    // counted, so x2 overshoots (27-32 deg) while one step per click is close (~15 deg). Set
+    // fastTurnSensitivity1 (e.g. 40 = 25 clicks/s) to turn it on for the "fast" lines.
+    int fastTurnSensitivity1 = 0;   // Average ms per click at or below which a turn is fast; 0 = off
     int fastTurnSensitivity2 = 0;   // Optional second, faster band (ms per click); 0 = off
     int fastTurnIncrements1 = 2;    // Steps per click for a fast turn
     int fastTurnIncrements2 = 3;    // Steps per click in the second band
