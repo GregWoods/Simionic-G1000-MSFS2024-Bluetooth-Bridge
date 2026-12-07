@@ -204,6 +204,7 @@ struct GlobalSettings {
     // (5-10% of fast-turn clicks). A real reversal needs a stop first, which takes well over this window.
     int bounceMaxClicks = 2;        // At most this many opposite clicks are ignored ...
     int bounceWindowMs = 150;       // ... when they arrive within this time of a fast click the other way
+    int stepSpacingMs = 5;          // Pause between the steps of one input (ms), so multi-step turns move smoothly
     
     // For orbit feature
     double orbitRadius = 5.0;            // NM distance to trigger orbit
@@ -1247,6 +1248,7 @@ bool load_master_config(const std::string& filename) {
             g_settings.newTurnPause = shb.value("newTurnPause", g_settings.newTurnPause);
             g_settings.bounceMaxClicks = shb.value("bounceMaxClicks", g_settings.bounceMaxClicks);
             g_settings.bounceWindowMs = shb.value("bounceWindowMs", g_settings.bounceWindowMs);
+            g_settings.stepSpacingMs = shb.value("stepSpacingMs", g_settings.stepSpacingMs);
             
             g_settings.orbitRadius = shb.value("orbitRadius", g_settings.orbitRadius);
             g_settings.orbitHeadingCorrectionFar = shb.value("orbitHeadingCorrectionFar", g_settings.orbitHeadingCorrectionFar);
@@ -1452,6 +1454,17 @@ static void send_calc_code_safely(const std::string& code) {
 
     strncpy_s(ccode.data(), ccode.size(), code.c_str(), _TRUNCATE);
     wasmPtr->executeCalclatorCode(ccode.data());
+}
+
+// Sends a command `steps` times, stepSpacingMs apart. MSFS takes every repeat even back to back, but then the
+// whole movement lands in one frame (the heading bug jumps); a few ms between steps makes it move like a knob.
+static void send_steps(const std::string& code, int steps) {
+    for (int i = 0; i < steps; ++i) {
+        if (i > 0 && g_settings.stepSpacingMs > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(g_settings.stepSpacingMs));
+        }
+        send_calc_code_safely(code);
+    }
 }
 
 // Clears the fast-turn history of one input (guarded, BLE threads)
@@ -1670,9 +1683,7 @@ static void handle_input(const std::string& cleanMac, const std::string& role, u
                                 std::cout << steps_detail;
                                 std::cout << "\n";
                             }
-                            for(int i = 0; i < repetitions; ++i) {
-                                send_calc_code_safely(command);
-                            }
+                            send_steps(command, repetitions);
                         }
                     }).detach();
                     return; // Halt execution
@@ -1746,9 +1757,7 @@ static void handle_input(const std::string& cleanMac, const std::string& role, u
                     std::cout << "\n";
                 }
                 // Send the command once per step
-                for(int i = 0; i < repetitions; ++i) {
-                    send_calc_code_safely(command);
-                }
+                send_steps(command, repetitions);
             }
         }
 }

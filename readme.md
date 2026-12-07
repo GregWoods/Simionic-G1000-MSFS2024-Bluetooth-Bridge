@@ -157,6 +157,7 @@ The corresponding external hardware device (like the Simionic SHB1000) powered o
           An optional second, faster band (`fastTurnSensitivity2`, 0 = off) and its steps per click (`fastTurnIncrements2`).\
           How long a pause needs to be (in milliseconds) so an input is interpreted as a new turn signal (`newTurnPause`).\
           Bounce filter for `fast` knobs: up to `bounceMaxClicks` (default 2) wrong-way clicks are ignored when they arrive within `bounceWindowMs` (default 150) of a fast click the other way.\
+          The pause between the steps of one input (`stepSpacingMs`, default 5 ms). MSFS takes repeats sent back to back, but they then land in one frame and e.g. the heading bug jumps; a few ms between steps makes it move like a real knob.\
           The radius (in NM) used by the Orbiter function (`orbitRadius`).\
           The heading correction angle (in degrees) when far from the orbit center (`orbitHeadingCorrectionFar`).\
           The heading correction angle (in degrees) when near the orbit center (`orbitHeadingCorrectionNear`).\
