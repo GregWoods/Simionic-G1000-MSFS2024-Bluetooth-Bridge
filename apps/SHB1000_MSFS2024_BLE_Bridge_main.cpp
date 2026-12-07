@@ -296,6 +296,15 @@ static void play_gggd_sequence(); // Forward declaration
 // --- NATIVE SIMCONNECT FOR A-VARS ---
 #include <SimConnect.h>
 HANDLE g_hSimConnectNative = NULL;
+
+// Simulator reconnect requests (see #55):
+// - g_request_native_reset: the native SimConnect thread closes its connection and opens a new one
+//   (set on SIMCONNECT_RECV_ID_QUIT, or by the user with R).
+// - g_request_wasm_restart: the heartbeat thread stops the FSUIPC WAPI connection and starts it again.
+//   WAPI only notices a lost sim when MSFS sends QUIT; after an unclean exit (crash, hang, killed) it would
+//   keep reporting isRunning() forever. So whenever the native connection is lost, WAPI is restarted too.
+std::atomic<bool> g_request_native_reset{false};
+std::atomic<bool> g_request_wasm_restart{false};
 enum DATA_DEFINE_ID { DEFINITION_AIRCRAFT_TITLE = 1, DEFINITION_ORBIT_DATA = 2 };
 // REQUEST_AIRCRAFT_TITLE_AUTO: re-query after an "aircraft loaded"/"flight started" event; ignored if the title didn't change
 enum DATA_REQUEST_ID { REQUEST_AIRCRAFT_TITLE = 1, REQUEST_ORBIT_DATA = 2, REQUEST_AIRCRAFT_TITLE_AUTO = 3 };
@@ -877,7 +886,9 @@ void CALLBACK MyNativeDispatchProc(SIMCONNECT_RECV* pData, DWORD cbData, void* p
             break;
         }
         case SIMCONNECT_RECV_ID_QUIT: {
-            g_hSimConnectNative = NULL;
+            // Don't drop the handle here (we are inside CallDispatch): the native thread closes it properly
+            std::cout << "\n[SIMCONNECT] Simulator closed. Waiting for it to start again..." << std::endl;
+            g_request_native_reset = true;
             break;
         }
     }
@@ -2825,6 +2836,7 @@ int main(int argc, char* argv[]) {
 
         while (!g_ble.shuttingDown) {
             if (g_hSimConnectNative == NULL) {
+                g_request_native_reset = false; // Nothing to reset - a request must not close the next new connection
                 if (SUCCEEDED(SimConnect_Open(&g_hSimConnectNative, "BLE Bridge Native", NULL, 0, 0, 0))) {
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_AIRCRAFT_TITLE, "TITLE", NULL, SIMCONNECT_DATATYPE_STRING256);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "AUTOPILOT MASTER", "Bool", SIMCONNECT_DATATYPE_INT32);
@@ -2854,10 +2866,16 @@ int main(int argc, char* argv[]) {
             if (g_hSimConnectNative) {
                 HRESULT hr = SimConnect_CallDispatch(g_hSimConnectNative, MyNativeDispatchProc, NULL);
                 
-                if (FAILED(hr)) {
-                    std::cout << "\n[SIMCONNECT] Native connection lost! Will attempt to reconnect..." << std::endl;
-                    SimConnect_Close(g_hSimConnectNative);
+                bool reset_requested = g_request_native_reset.exchange(false);
+                if (FAILED(hr) || reset_requested) {
+                    if (FAILED(hr)) {
+                        std::cout << "\n[SIMCONNECT] Native connection lost! Will attempt to reconnect..." << std::endl;
+                    }
+                    HANDLE h = g_hSimConnectNative;
                     g_hSimConnectNative = NULL;
+                    SimConnect_Close(h);
+                    // The WASM (WAPI) connection went with it, even if WAPI hasn't noticed: restart that too
+                    g_request_wasm_restart = true;
                 } else {
                     // Periodic refresh of Orbit Data to drive SimRate tracking
                     SimConnect_RequestDataOnSimObject(g_hSimConnectNative, REQUEST_ORBIT_DATA, DEFINITION_ORBIT_DATA, SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD_ONCE);
@@ -2911,7 +2929,27 @@ int main(int argc, char* argv[]) {
 
         while (!g_ble.shuttingDown) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
-            
+
+            // Restart WAPI when asked (sim lost or R). Done only here, so start() never runs from two threads.
+            bool start_now = false;
+            if (wasmPtr && g_request_wasm_restart.exchange(false)) {
+                if (wasmPtr->isRunning()) {
+                    wasmPtr->end(); // WAPI's worker sees this within ~0.5 s, closes its connection and exits
+                    for (int i = 0; i < 40 && wasmPtr->isRunning(); i++) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
+                    // The worker clears its connection a moment before it marks itself finished; a start()
+                    // in that gap would open a connection with no worker serving it
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                }
+                if (wasmPtr->isRunning()) {
+                    std::cout << "\n[SimPing] WASM connection did not close; will retry." << std::endl;
+                    g_request_wasm_restart = true;
+                } else {
+                    start_now = true;
+                }
+            }
+
             if (wasmPtr) {
                 if (wasmPtr->isRunning()) {
                     if (!was_connected) {
@@ -2941,7 +2979,7 @@ int main(int argc, char* argv[]) {
                     }
                     
                     // Periodically try to restart / notify user we are still looking
-                    if (check_counter % 10 == 0 && !was_connected) {
+                    if ((check_counter % 10 == 0 || start_now) && !was_connected) {
                         if (g_discoveryFinished) {
                             std::cout << "[SimPing] Searching for WASM module. Is the simulator in cockpit mode?" << std::endl;
                         }
